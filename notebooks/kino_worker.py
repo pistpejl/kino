@@ -32,6 +32,8 @@ SUPPORTS = ["video", "wan-2.2", "wan-2.2-ti2v-5b", "ltx-video", "lipsync", "muse
 # 'qwen38-vl' = Qwen3.8 27B abliterated (vision-language, image+text in → text out) in llama.cpp, added at
 # registration when the GPU has room (kino_qwen38.py). It is unloaded before every other GPU job.
 READY: set = set()  # engines whose code + weights are downloaded; sent with every heartbeat
+# 'mmaudio' = MMAudio video-to-audio ("Lägg till ljud": sound that matches a clip, from a text prompt, or sound from text
+# alone; own venv, kino_mmaudio.py). Jobs of kind 'audio' answer with a FLAC; the server mixes/replaces it on the clip.
 # 'latentsync' = LatentSync 1.5 video-to-video lip sync (own venv, kino_latentsync.py) and 'echomimic-v3' =
 # EchoMimic V3 Flash, image + audio -> singing with head/body motion (own venv, kino_echomimic.py). Both are
 # added at registration only if the card/disk can hold them, and downloaded lazily on their first job.
@@ -113,7 +115,7 @@ class WorkerClient:
         if error:
             add("error", error)
         if file and file.exists():
-            mime = "application/json" if file.suffix == ".json" else "video/mp4"
+            mime = {".json": "application/json", ".flac": "audio/flac", ".wav": "audio/wav"}.get(file.suffix.lower(), "video/mp4")
             add("file", file.read_bytes(), filename=file.name, mime=mime)
         parts.append(b"--" + boundary.encode() + b"--\r\n")
         body = b"".join(parts)
@@ -169,6 +171,19 @@ def echomimic_wanted() -> bool:
         return False
 
 
+def mmaudio_wanted() -> bool:
+    """MMAudio (video-to-audio, ~6 GB VRAM in fp16) needs a ~7 GB card and ~24 GB disk for its own venv + weights."""
+    try:
+        import kino_mmaudio as mm  # type: ignore
+        ok, why = mm.wanted()
+        if not ok:
+            eprint(f"MMAudio annonseras inte: {why}")
+        return bool(ok)
+    except Exception as err:
+        eprint(f"MMAudio annonseras inte: {err}")
+        return False
+
+
 _SUPPORTS_CACHE: list = []
 
 
@@ -179,6 +194,8 @@ def supports_list() -> list:
             extra.append("latentsync")
         if echomimic_wanted():
             extra.append("echomimic-v3")
+        if mmaudio_wanted():
+            extra.append("mmaudio")
         if qwen38_wanted():
             extra.append("qwen38-vl")
         _SUPPORTS_CACHE.extend(SUPPORTS + extra)
@@ -276,6 +293,35 @@ def mock_asr(job: dict, work: Path) -> Path:
     return out
 
 
+def mock_sound(job: dict, work: Path) -> Path:
+    """A short tone as FLAC (no model) so the whole 'Lägg till ljud' chain can be tested without a GPU."""
+    opts = job.get("options") or {}
+    seconds = max(1.0, min(10.0, float(opts.get("seconds") or job.get("seconds") or 3)))
+    out = work / "mmaudio.flac"
+    subprocess.check_call(["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds:.2f}:sample_rate=44100",
+                           "-ac", "1", "-sample_fmt", "s16", "-c:a", "flac", str(out)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    return out
+
+
+def real_sound(job: dict, video: Path | None, work: Path) -> Path:
+    """MMAudio in its own venv (subprocess, so its ~6 GB leave VRAM when it exits). MuseTalk/diffusers are dropped first."""
+    try:
+        import kino_worker_models as km  # type: ignore
+        km._unload_musetalk()
+        km._free()
+    except Exception:
+        pass
+    import kino_mmaudio as mm  # type: ignore
+    o = job.get("options") or {}
+    neg = o.get("negative")
+    out = mm.run(video if video and Path(video).exists() else None, work / "mm", prompt=o.get("prompt") or job.get("prompt") or "",
+                 negative=neg if isinstance(neg, str) else None, seconds=o.get("seconds") or job.get("seconds"),
+                 seed=int(o.get("seed") if o.get("seed") is not None else 42))
+    READY.add("mmaudio")
+    return out
+
+
 def real_asr(job: dict, audio: Path, work: Path) -> Path:
     """WhisperX in its own venv (subprocess). MuseTalk is unloaded first so the card is free."""
     try:
@@ -301,6 +347,8 @@ def engine_label(job: dict) -> str:
     eng = (job.get("engine") or "video").lower()
     if job.get("kind") == "vlm":
         return "Qwen3.8 27B abliterated (llama.cpp)"
+    if job.get("kind") == "audio" or eng == "mmaudio":
+        return "MMAudio large_44k_v2 (video till ljud)"
     if job.get("kind") == "asr" or eng == "whisperx":
         return "WhisperX large-v3 + ordjustering"
     if eng == "latentsync":
@@ -336,7 +384,10 @@ def process_job(client: WorkerClient, job: dict, mock: bool) -> None:
             return
         if not mock:
             qwen38_unload()  # free the GPU for video / lip sync / WhisperX
-        if job.get("kind") == "asr":
+        if job.get("kind") == "audio":
+            out = mock_sound(job, work) if mock else real_sound(job, video, work)
+            name = f"GPU-session ({'mock, ' if mock else ''}{engine_label(job)})"
+        elif job.get("kind") == "asr":
             if not audio:
                 raise RuntimeError("Transkribering kräver ljud.")
             out = mock_asr(job, work) if mock else real_asr(job, audio, work)
@@ -448,8 +499,17 @@ def run_loop(server: str, code: str, mock: bool = False, platform: str | None = 
             pass
         if os.environ.get("KINO_ECHOMIMIC_PREFETCH", "0") == "1":
             threading.Thread(target=prefetch_engine, args=("kino_echomimic", "EchoMimic V3", "echomimic-v3"), daemon=True).start()
+    if not mock and "mmaudio" in sup:
+        try:
+            import kino_mmaudio as _mm  # type: ignore
+            if _mm.is_ready():
+                READY.add("mmaudio")
+        except Exception:
+            pass
+        if os.environ.get("KINO_MMAUDIO_PREFETCH", "0") == "1":
+            threading.Thread(target=prefetch_engine, args=("kino_mmaudio", "MMAudio", "mmaudio"), daemon=True).start()
     if mock:
-        READY.update(x for x in ("latentsync", "echomimic-v3") if x in sup)
+        READY.update(x for x in ("latentsync", "echomimic-v3", "mmaudio") if x in sup)
     if not mock and os.environ.get("KINO_WHISPERX_PREFETCH", "1") != "0":
         threading.Thread(target=prefetch_whisperx, daemon=True).start()
     if not mock and os.environ.get("KINO_QWEN38_PREFETCH", "1") != "0" and "qwen38-vl" in (info.get("supports") or []):

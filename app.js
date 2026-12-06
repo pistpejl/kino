@@ -383,6 +383,7 @@ function ageOk() { try { if (localStorage.getItem('kino.18') === '1') return tru
       acts.append(h('button', { class: 'text', onclick: () => { st.carry = { name: item.name, url: item.url, blob: item.blob }; location.hash = '#/edit'; } }, 'Redigera'));
       acts.append(h('button', { class: 'text', onclick: () => { st.lipPortrait = { name: item.name || 'verk.png', url: item.url, blob: item.blob, source: 'verk' }; location.hash = '#/lappsynk'; } }, 'Läppsynk'));
     }
+    if (kind === 'video' && !/MMAudio/i.test(item.engineName || '')) acts.append(h('button', { class: 'text', type: 'button', onclick: () => { st.soundCarry = { name: item.name || 'klipp.mp4', url: item.url, blob: item.blob }; location.hash = '#/ljud'; } }, 'Lägg till ljud'));
     acts.append(h('button', { class: 'text dim', onclick: () => { const i = st.results[kind].indexOf(item); if (i >= 0) st.results[kind].splice(i, 1); if (item.libId && LIB) LIB.remove(item.libId).catch(() => null); card.remove(); } }, 'Ta bort'));
     card.append(acts);
     // Coverr API terms: show a clickable Coverr credit when Coverr clips are used
@@ -712,6 +713,101 @@ function ageOk() { try { if (localStorage.getItem('kino.18') === '1') return tru
       status, h('div', { class: 'ctabar' }, go, cancelBtn)), grid);
   }
 
+  // ---- Lägg till ljud: MMAudio (video → ljud, eller text → ljud) på GPU-sessionen ----
+  async function ljudView(v) {
+    v.append(pagehead('Lägg till ljud', 'Ljud som passar bilden – publik och applåder, regn, stadsgata, hav – skapat av MMAudio på din GPU-session. Blanda in det under klippets eget ljud (t.ex. en låt) eller byt ut ljudet. Utan video skriver du en text och får en ljudfil. Bra på miljöljud och effekter, svagt på musik och tydligt tal. Bara SFW.'));
+    const carry = st.soundCarry || null; st.soundCarry = null;
+    let src = carry; // { name, url?, blob? } – ett klipp från Video/Klipp/Mina verk
+    const fileRef = (u) => { const m = /\/files\/([a-f0-9]{16}\.mp4)(?:\?|$)/.exec(String(u || '')); return m ? m[1] : null; };
+    const srcBox = h('div', { class: 'lipportrait' });
+    const vUp = h('input', { type: 'file', accept: 'video/mp4,video/quicktime,video/webm,video/*', onchange: () => { const f = vUp.files[0]; if (!f) return; if (f.size > 60 * 1048576) { vUp.value = ''; return say('Videon får vara max 60 MB.', true); } src = { name: f.name, blob: f }; paintSrc(); } });
+    const mode = select([['mix', 'Blanda in under klippets eget ljud (t.ex. publik under en låt)'], ['replace', 'Byt ut klippets ljud mot det nya']], 'mix');
+    const prompt = h('textarea', { rows: 2, maxlength: 300, placeholder: 'Beskriv ljudet på engelska, t.ex. "concert crowd cheering, applause"' });
+    const negative = h('input', { type: 'text', maxlength: 200, value: 'music, speech, singing', placeholder: 'Ljud du inte vill ha' });
+    negative.value = 'music, speech, singing';
+    const vol = h('input', { type: 'range', min: 0, max: 200, step: 5, value: 60 }); vol.value = 60;
+    const volLbl = h('b', {}, '60 %');
+    const ovol = h('input', { type: 'range', min: 0, max: 200, step: 5, value: 100 }); ovol.value = 100;
+    const ovolLbl = h('b', {}, '100 %');
+    const secs = h('input', { type: 'number', min: 1, max: 60, step: 1, placeholder: 'hela klippet' });
+    const seed = h('input', { type: 'number', min: 0, step: 1, value: 42 }); seed.value = 42;
+    vol.oninput = () => { volLbl.textContent = `${vol.value} %`; };
+    ovol.oninput = () => { ovolLbl.textContent = `${ovol.value} %`; };
+    const info = h('div', { class: 'meta' }, 'Kollar GPU-sessionen…');
+    let sessOk = false; let ready = false;
+    const readSession = () => { const sup = (sessionInfo && sessionInfo.supports) || []; sessOk = Boolean(sessionInfo && sessionInfo.active && sup.includes('mmaudio')); ready = sessOk && (sessionInfo.ready || []).includes('mmaudio');
+      info.textContent = sessOk ? `GPU-session: MMAudio ${ready ? 'redo' : 'finns – första jobbet installerar miljön och hämtar ca 10 GB (15–40 min extra)'}` : sessionInfo && sessionInfo.active ? 'GPU-sessionen är ansluten men har en gammal notebook utan MMAudio – kör cellen som hämtar workern igen (eller starta om notebooken).' : 'Ingen GPU-session. Starta en under Inställningar › Starta renderingssession och kör notebooken.'; };
+    const onSess = () => { if (!info.isConnected) return document.removeEventListener('kino-session', onSess); readSession(); };
+    document.addEventListener('kino-session', onSess); readSession(); pollSession();
+    const paintSrc = () => {
+      srcBox.innerHTML = '';
+      if (!src) { srcBox.append(h('span', { class: 'meta' }, 'Ingen video vald – då görs bara ett ljud av texten (ange sekunder nedan).')); }
+      else { const u = src.blob ? URL.createObjectURL(src.blob) : abs(src.url); srcBox.append(h('video', { src: u, controls: true, muted: true, playsinline: true }), h('span', { class: 'meta' }, `${src.name || 'klipp'} · ${src.blob ? 'egen fil' : 'från KINO'}`)); }
+      mode.disabled = !src; secs.placeholder = src ? 'hela klippet (max 60 s)' : 'sekunder, t.ex. 10';
+    };
+    const presetBtns = ([
+      { id: 'crowd', label: 'Publik och applåder', prompt: 'concert crowd cheering, applause' },
+      { id: 'rain', label: 'Regn', prompt: 'steady rain falling on the ground, soft distant thunder' },
+      { id: 'street', label: 'Stadsgata', prompt: 'busy city street ambience, cars passing, footsteps, distant traffic' },
+      { id: 'ocean', label: 'Hav', prompt: 'ocean waves rolling onto a beach, seagulls in the distance' },
+      { id: 'forest', label: 'Skog och fåglar', prompt: 'forest ambience, birds singing, light wind in the leaves' },
+    ]).map((p) => h('button', { class: 'chip', type: 'button', onclick: (e) => { prompt.value = p.prompt; vol.value = 60; vol.oninput(); if (src) mode.value = 'mix'; presetBtns.forEach((b) => b.classList.remove('on')); e.currentTarget.classList.add('on'); } }, h('span', { class: 'cn' }, p.label), h('span', { class: 'ch' }, p.prompt.split(',')[0])));
+    const status = h('div', { class: 'status', role: 'status', 'aria-live': 'polite' });
+    function say(m, err) { status.textContent = m; status.classList.toggle('err', Boolean(err)); }
+    const grid = h('div', { class: 'results', 'data-empty': 'Dina ljudsatta klipp visas här.' });
+    st.results.video.filter((x) => /MMAudio/i.test(x.engineName || '')).forEach((x) => grid.append(resultCard(x, 'video')));
+    const cancelBtn = h('button', { class: 'text cancel', type: 'button', hidden: true }, 'Avbryt');
+    const go = h('button', { class: 'text primary cta-main', type: 'button' }, 'Lägg till ljud');
+    let ac = null;
+    go.onclick = async () => {
+      if (st.lane === 'nsfw') return say('Lägg till ljud körs på GPU-sessionen, som bara är för SFW. Byt till SFW uppe till höger.', true);
+      const text = prompt.value.trim(); if (!text) return say('Välj en förinställning eller beskriv ljudet.', true);
+      if (minorText(text)) return say(REFUSE, true);
+      if (!src && !(+secs.value > 0)) return say('Utan video: ange hur många sekunder ljud du vill ha (1–60).', true);
+      if (!sessOk) return say('Ingen GPU-session med MMAudio är ansluten. Starta en under Inställningar › Starta renderingssession (kör notebooken – hämta workern igen så får den MMAudio).', true);
+      ac = new AbortController(); go.disabled = true; cancelBtn.hidden = false; status.classList.add('busy');
+      let serverJob = null;
+      const untrack = track('Lägg till ljud', async () => { ac.abort(); if (serverJob) await fetch(`${API}/jobs/${serverJob}`, { method: 'DELETE' }).catch(() => null); });
+      cancelBtn.onclick = async () => { cancelBtn.disabled = true; ac.abort(); if (serverJob) await fetch(`${API}/jobs/${serverJob}`, { method: 'DELETE' }).catch(() => null); };
+      try {
+        const fd = new FormData(); fd.append('lane', 'sfw'); fd.append('prompt', text); fd.append('negative', negative.value.trim());
+        fd.append('mode', src ? mode.value : 'replace'); fd.append('volume', vol.value); fd.append('origVolume', ovol.value); fd.append('seed', seed.value || '42');
+        if (+secs.value > 0) fd.append('seconds', secs.value);
+        if (src) {
+          const ref = !src.blob && fileRef(src.url);
+          if (ref) fd.append('videoRef', ref);
+          else {
+            const blob = src.blob || await fetch(abs(src.url), { signal: ac.signal }).then((x) => { if (!x.ok) throw new Error('Kunde inte läsa klippet. Ladda upp det igen.'); return x.blob(); });
+            if (blob.size > 60 * 1048576) throw new Error('Klippet är över 60 MB. Klipp ner det först.');
+            fd.append('video', blob, /\.(mp4|mov|webm)$/i.test(src.name || '') ? src.name : 'klipp.mp4');
+          }
+        }
+        say(ready ? 'Skickar till din GPU-session (MMAudio)…' : 'Skickar till din GPU-session (MMAudio) – första gången installeras miljön och ca 10 GB hämtas, det kan ta 15–40 min.');
+        const r = await fetch(`${API}/sound`, { method: 'POST', body: fd, signal: ac.signal });
+        if (!r.ok) throw new Error(await errMsg(r));
+        const j = await r.json(); serverJob = j.jobId;
+        const out = await poll(j.jobId, (m) => say(m || 'Jobbar…'), ac.signal);
+        if (out.kind === 'audio') {
+          const card = h('div', { class: 'card' }, h('audio', { src: abs(out.url), controls: true }), h('div', { class: 'meta' }, out.engineName), h('div', { class: 'acts' }, h('a', { class: 'text', href: abs(out.url), download: 'ljud.wav', target: '_blank' }, 'Ladda ned')));
+          grid.prepend(card); say('Klart! Ljudfilen är gjord av MMAudio.');
+        } else { st.results.video.unshift(out); grid.prepend(resultCard(out, 'video')); say(`Klart! ${out.mixed ? 'Ljudet är inblandat under klippets eget ljud.' : 'Ljudet är lagt på klippet.'} Sparad i Mina verk.`); }
+      } catch (e) { say(e.cancelled || ac.signal.aborted ? 'Avbrutet.' : String(e.message || e).slice(0, 300), !(e.cancelled || ac.signal.aborted)); }
+      finally { untrack(); go.disabled = false; cancelBtn.hidden = true; cancelBtn.disabled = false; status.classList.remove('busy'); }
+    };
+    paintSrc();
+    // förinställningar och sparade värden från servern (en källa till sanning); fungerar även utan svar
+    fetch(`${API}/sound/info`).then((r) => r.json()).then((i) => { if (i && i.defaultNegative && !negative.dataset.touched) negative.value = i.defaultNegative; }).catch(() => null);
+    negative.addEventListener('input', () => { negative.dataset.touched = '1'; });
+    v.classList.add('two');
+    v.append(h('div', { class: 'compbox lipsync' },
+      h('section', { class: 'step' }, h('b', {}, '1. Klipp'), h('div', { class: 'librow' }, field('Välj video (max 60 MB, högst 60 s)', vUp, true)), srcBox),
+      h('section', { class: 'step' }, h('b', {}, '2. Vilket ljud?'), h('div', { class: 'chips presets' }, ...presetBtns), field('Beskrivning (engelska funkar bäst)', prompt, true), field('Inte med (negativ prompt)', negative, true)),
+      h('section', { class: 'step' }, h('b', {}, '3. Mix'), field('Läge', mode, true),
+        h('label', { class: 'wide' }, h('span', {}, 'Nytt ljud ', volLbl), vol), h('label', { class: 'wide' }, h('span', {}, 'Klippets eget ljud (vid inblandning) ', ovolLbl), ovol),
+        h('div', { class: 'grid2' }, field('Sekunder (tomt = hela klippet)', secs), field('Seed', seed)), info),
+      status, h('div', { class: 'ctabar' }, go, cancelBtn)), grid);
+  }
+
   // ---- views ----
   const ICONS = {
     viral: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
@@ -793,7 +889,7 @@ function ageOk() { try { if (localStorage.getItem('kino.18') === '1') return tru
     models.append(ul);
   }
 
-  const LAST_NAMES = { snabbvideo: 'Snabbvideo', mikrodrama: 'Mikrodrama', image: 'Bild', video: 'Video', music: 'Musikvideo', script: 'Manus', edit: 'Redigera bild', timeline: 'Tidslinje', klipp: 'Klipp ur lång video', lappsynk: 'Läppsynk', 'video-prompt': 'Video → prompt', 'gor-om': 'Gör om klipp', format: 'Format', filmbibel: 'Filmbibel' };
+  const LAST_NAMES = { snabbvideo: 'Snabbvideo', mikrodrama: 'Mikrodrama', image: 'Bild', video: 'Video', music: 'Musikvideo', script: 'Manus', edit: 'Redigera bild', timeline: 'Tidslinje', klipp: 'Klipp ur lång video', lappsynk: 'Läppsynk', ljud: 'Lägg till ljud', 'video-prompt': 'Video → prompt', 'gor-om': 'Gör om klipp', format: 'Format', filmbibel: 'Filmbibel' };
   const hub = (v, title, sub, items) => {
     const nsfw = st.lane === 'nsfw';
     v.append(pagehead(title, sub), h('div', { class: 'hub' }, items.map(([ic, t, d, href, preset, sfwOnly]) => {
@@ -825,6 +921,7 @@ function ageOk() { try { if (localStorage.getItem('kino.18') === '1') return tru
       ['v2p', 'Video → prompt', 'Ladda upp ett klipp, få en text-till-video-prompt med scener', '#/video-prompt'],
       ['video', 'Gör om klipp', 'Referensklipp + dina bilder blir en ny video med samma klipp, ljud och rörelse', '#/gor-om', null, true],
       ['lipsync', 'Läppsynk', 'Porträtt + låt eller text blir ett sjungande klipp', '#/lappsynk'],
+      ['music', 'Lägg till ljud', sessionInfo && sessionInfo.active && (sessionInfo.supports || []).includes('mmaudio') ? 'Egen GPU · MMAudio: publik, regn, hav … under klippet, eller byt ljud' : 'Egen GPU · MMAudio: ljud som passar klippet (kräver GPU-session med MMAudio)', '#/ljud'],
       ...(sessionInfo && sessionInfo.active && (sessionInfo.supports || []).includes('latentsync') ? [['lipsync', 'Läppsynka video', 'Egen GPU · LatentSync 1.5 synkar munnen i en video med nytt ljud (upp till 30 s)', '#/lappsynk?video=1']] : []),
       ['image', 'Tillgångsbibliotek', 'Uppladdningar och färdiga verk, sparade i webbläsaren', '#/bibliotek'],
       ['face', 'Ansiktsbyte', 'Egen GPU · bara samtyckta artister', '#/motor?t=faceswap'],
@@ -2330,6 +2427,7 @@ function ageOk() { try { if (localStorage.getItem('kino.18') === '1') return tru
               h('a', { class: 'text', href: abs(c.cover), download: `omslag-${idx + 1}.jpg`, target: '_blank', rel: 'noopener' }, 'Ladda ner omslag'))) : null),
         h('div', { class: 'acts' },
           h('a', { class: 'text primary', href: `${abs(c.url)}${c.url.includes('?') ? '&' : '?'}dl=1`, download: `klipp-${idx + 1}.mp4` }, 'Ladda ner'),
+          h('button', { class: 'text', type: 'button', onclick: () => { st.soundCarry = { name: `klipp-${idx + 1}.mp4`, url: c.url }; location.hash = '#/ljud'; } }, 'Lägg till ljud'),
           sel, redo), note);
       return card;
     }
@@ -3699,9 +3797,9 @@ function ageOk() { try { if (localStorage.getItem('kino.18') === '1') return tru
   }
 
   const VIEWS = { snabbvideo: snabbvideoView, mikrodrama: mikrodramaView, agent: agentView, persona: personaView, klipp: klippView, script: scriptView, '': home, image: imageView, video: videoView, music: musicView, edit: editView, timeline: timelineView,
-    skapa: skapaView, viral: viralView, verktyg: verktygView, verk: verkView, lappsynk: lappsynkView, 'video-prompt': videoPromptView, 'gor-om': gorOmView, format: formatView, filmbibel: filmbibleView, bibliotek: bibliotekView, installningar: settingsView, motor: settingsView };
-  const ALIAS = { formats: 'format', formater: 'format', 'format-galleri': 'format', remake: 'gor-om', 'gör-om': 'gor-om', gorom: 'gor-om', video2prompt: 'video-prompt', videoprompt: 'video-prompt', quickvideo: 'snabbvideo', 'quick-video': 'snabbvideo', microdrama: 'mikrodrama', 'micro-drama': 'mikrodrama', lipsync: 'lappsynk', 'läppsynk': 'lappsynk', library: 'bibliotek', create: 'skapa', tools: 'verktyg', settings: 'installningar', 'inställningar': 'installningar', results: 'verk', home: '', bible: 'filmbibel', filmbible: 'filmbibel', 'film-bible': 'filmbibel', slate: 'filmbibel' };
-  const SECTION = { '': '', snabbvideo: 'snabbvideo', mikrodrama: 'mikrodrama', agent: 'skapa', persona: 'skapa', skapa: 'skapa', image: 'skapa', video: 'skapa', music: 'skapa', script: 'skapa', viral: 'skapa', verktyg: 'verktyg', edit: 'verktyg', timeline: 'verktyg', klipp: 'verktyg', motor: 'verktyg', lappsynk: 'verktyg', 'video-prompt': 'verktyg', 'gor-om': 'verktyg', format: 'skapa', filmbibel: 'skapa', verk: 'verk', bibliotek: 'verk' };
+    skapa: skapaView, viral: viralView, verktyg: verktygView, verk: verkView, lappsynk: lappsynkView, ljud: ljudView, 'video-prompt': videoPromptView, 'gor-om': gorOmView, format: formatView, filmbibel: filmbibleView, bibliotek: bibliotekView, installningar: settingsView, motor: settingsView };
+  const ALIAS = { formats: 'format', formater: 'format', 'format-galleri': 'format', remake: 'gor-om', 'gör-om': 'gor-om', gorom: 'gor-om', video2prompt: 'video-prompt', videoprompt: 'video-prompt', quickvideo: 'snabbvideo', 'quick-video': 'snabbvideo', microdrama: 'mikrodrama', 'micro-drama': 'mikrodrama', lipsync: 'lappsynk', 'läppsynk': 'lappsynk', sound: 'ljud', 'ljud-till-video': 'ljud', mmaudio: 'ljud', library: 'bibliotek', create: 'skapa', tools: 'verktyg', settings: 'installningar', 'inställningar': 'installningar', results: 'verk', home: '', bible: 'filmbibel', filmbible: 'filmbibel', 'film-bible': 'filmbibel', slate: 'filmbibel' };
+  const SECTION = { '': '', snabbvideo: 'snabbvideo', mikrodrama: 'mikrodrama', agent: 'skapa', persona: 'skapa', skapa: 'skapa', image: 'skapa', video: 'skapa', music: 'skapa', script: 'skapa', viral: 'skapa', verktyg: 'verktyg', edit: 'verktyg', timeline: 'verktyg', klipp: 'verktyg', motor: 'verktyg', lappsynk: 'verktyg', ljud: 'verktyg', 'video-prompt': 'verktyg', 'gor-om': 'verktyg', format: 'skapa', filmbibel: 'skapa', verk: 'verk', bibliotek: 'verk' };
   function route() {
     let raw = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
     let [k, q] = raw.split('?'); k = k || '';
